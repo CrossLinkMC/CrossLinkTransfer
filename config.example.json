@@ -1,0 +1,11 @@
+{
+    "xuidCarrierPrefix": "CrossLink-XUID:",
+    "deviceCarrierPrefix": "crosslink:xuid:",
+    "prewarmTimeoutSeconds": 20,
+    "agentTimeoutSeconds": 10,
+    "bindTimeoutSeconds": 30,
+    "requireTargetAgent": true,
+    "freezeSourcePlayer": true,
+    "forceDisableClientCache": true,
+    "blockVanillaTransfer": true
+}

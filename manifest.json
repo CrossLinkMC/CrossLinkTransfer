@@ -1,0 +1,12 @@
+{
+    "name": "CrossLinkTransfer",
+    "entry": "CrossLinkTransfer.dll",
+    "type": "native",
+    "version": "0.1.0",
+    "platform": "windows",
+    "author": "xianyubb",
+    "description": "Seamless cross-server transfer for the CrossLink gateway: prewarms a target backend, replays the login sequence, bridges the dimension load and commits or rolls the handoff back.",
+    "extraInfo": {
+        "minProtocolVersion": "1001"
+    }
+}
