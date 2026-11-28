@@ -76,8 +76,18 @@ net::Verdict LoginCaptureInterceptor::onPacket(net::PacketContext& context) {
 
 net::Verdict RuntimeIdInterceptor::onPacket(net::PacketContext& context) {
     auto state = transferSession(context.session());
-    const auto clientId = state->clientRuntimeId();
-    const auto backendId = state->backendRuntimeId();
+    const auto handoff = state->handoff();
+    if (handoff && !handoff->finished()) {
+        if (context.flow() == net::Flow::ToClient
+            && context.server() == handoff->target() && !handoff->startGameDelivered.load()) {
+            return net::Verdict::Forward;
+        }
+        if (context.flow() == net::Flow::ToBackend && handoff->phase() != HandoffPhase::Prewarming
+            && !handoff->startGameDelivered.load() && context.id() != proto::PacketId::ServerboundLoadingScreen) {
+            return net::Verdict::Drop;
+        }
+    }
+    const auto [clientId, backendId] = state->runtimeIds();
     if (clientId == 0 || backendId == 0 || clientId == backendId) return net::Verdict::Forward;
 
     auto& packet = context.packet();
@@ -90,10 +100,24 @@ net::Verdict RuntimeIdInterceptor::onPacket(net::PacketContext& context) {
         }
         return net::Verdict::Forward;
     }
+    if (auto* action = proto::asOrNull<proto::PlayerActionPacket>(packet)) {
+        if (auto decoded = action->decode(); decoded && action->runtimeId() == from) {
+            action->setRuntimeId(to);
+            if (!action->encode()) return net::Verdict::Drop;
+        }
+        return net::Verdict::Forward;
+    }
+    if (auto* initialized = proto::asOrNull<proto::SetLocalPlayerAsInitializedPacket>(packet)) {
+        if (auto decoded = initialized->decode(); decoded && initialized->runtimeId() == from) {
+            initialized->setRuntimeId(to);
+            if (!initialized->encode()) return net::Verdict::Drop;
+        }
+        return net::Verdict::Forward;
+    }
     if (auto* respawn = proto::asOrNull<proto::RespawnPacket>(packet)) {
-        if (const auto ignoredRespawn = respawn->decode(); respawn->runtimeId() == from) {
+        if (const auto decoded = respawn->decode(); decoded && respawn->runtimeId() == from) {
             respawn->setRuntimeId(to);
-            (void)respawn->encode();
+            if (!respawn->encode()) return net::Verdict::Drop;
         }
         return net::Verdict::Forward;
     }
@@ -118,62 +142,79 @@ net::Verdict HandoffInterceptor::onPacket(net::PacketContext& context) {
         return net::Verdict::Drop;
     }
 
-    if (!handoff || handoff->finished()) {
-        // No handoff running: remember the client's own runtime id and dimension
-        // from the world it first loaded.
-        if (context.flow() == net::Flow::ToClient && context.isCurrentBackend() && id == proto::PacketId::StartGame) {
-            if (auto* startGame = proto::asOrNull<proto::StartGamePacket>(context.packet())) {
-                if (const auto ignoredStartGame = startGame->decode(); state->clientRuntimeId() == 0) {
-                    state->setClientRuntimeId(startGame->runtimeId());
-                    state->setBackendRuntimeId(startGame->runtimeId());
-                    state->setClientDimension(startGame->dimension());
-                    state->setClientGameType(startGame->effectiveGameType());
-                    log().debug(
-                        "session {}: client runtime id {}, dimension {}",
-                        session.id().str(),
-                        startGame->runtimeId(),
-                        startGame->dimension()
-                    );
+    // Detaching saves and releases the player on the source, which makes BDS emit
+    // a Disconnect. The client must never see it: its session lives on the gateway,
+    // and the source leg is about to be replaced anyway.
+    if (handoff && !handoff->finished() && context.flow() == net::Flow::ToClient
+        && id == proto::PacketId::Disconnect && context.server() == handoff->source()) {
+        log().info(
+            "handoff {}: swallowed the source Disconnect, the client stays on the gateway",
+            handoff->operationId()
+        );
+        return net::Verdict::Drop;
+    }
+
+    if (context.flow() == net::Flow::ToClient && context.isCurrentBackend()
+        && context.server() != session.currentServer()) {
+        return net::Verdict::Drop;
+    }
+
+    if (context.flow() == net::Flow::ToBackend && id == proto::PacketId::ServerboundLoadingScreen) {
+        auto* loading = proto::asOrNull<proto::LoadingScreenPacket>(context.packet());
+        if (loading) {
+            auto handled = state->handleLoadingScreen(*loading);
+            if (!handled) {
+                log().warn("session {}: loading-screen handling failed: {}", session.id().str(), handled.error().message);
+                return net::Verdict::Drop;
+            }
+            if (*handled) {
+                if (handoff && handoff->dimensionBridgeActive.load()) {
+                    if (loading->type() == proto::LoadingScreenType::StartLoadingScreen) {
+                        mCoordinator.clientLoadingStarted(handoff);
+                    } else if (loading->type() == proto::LoadingScreenType::EndLoadingScreen) {
+                        mCoordinator.clientLoadingEnded(handoff);
+                    }
                 }
+                return net::Verdict::Consumed;
             }
         }
-        if (context.flow() == net::Flow::ToClient && id == proto::PacketId::ChangeDimension) {
-            if (auto* change = proto::asOrNull<proto::ChangeDimensionPacket>(context.packet())) {
-                if (const auto ignoredChange = change->decode(); !handoff) state->setClientDimension(change->dimension());
+    }
+
+    if (!handoff || handoff->finished()) {
+        if (context.flow() != net::Flow::ToClient || !context.isCurrentBackend()) return net::Verdict::Forward;
+        if (id == proto::PacketId::NetworkSettings) return net::Verdict::Drop;
+        if (id == proto::PacketId::StartGame) {
+            if (auto* startGame = proto::asOrNull<proto::StartGamePacket>(context.packet())) {
+                if (auto decoded = startGame->decode(); !decoded) {
+                    log().warn("cannot decode StartGame: {}", decoded.error().message);
+                    return net::Verdict::Drop;
+                }
+                state->setRuntimeIds(startGame->runtimeId(), startGame->runtimeId());
+                state->setClientUniqueId(startGame->actorUniqueId());
+                state->setClientDimension(startGame->dimension());
+                state->setClientGameType(startGame->effectiveGameType());
+                log().debug("session {}: client runtime id {}, dimension {}", session.id().str(), startGame->runtimeId(), startGame->dimension());
             }
         }
-        return net::Verdict::Forward;
+        if (auto encoded = context.packet().encode(); !encoded) return net::Verdict::Drop;
+        if (auto delivered = state->deliverWorldPacket(crosslink::Bytes{context.packet().bytes()}, id == proto::PacketId::StartGame, context.server()); !delivered) {
+            log().warn("session {}: cannot deliver world packet {}: {}", session.id().str(), context.packet().name(), delivered.error().message);
+        }
+        return net::Verdict::Consumed;
     }
 
     const auto targetLeg = handoff->targetLeg();
     const bool fromTarget = targetLeg != nullptr && context.server() == handoff->target();
 
-    // ---- traffic the client sent while a handoff is running ----------------
     if (context.flow() == net::Flow::ToBackend) {
-        if (id == proto::PacketId::ServerboundLoadingScreen) {
-            if (auto* loading = proto::asOrNull<proto::LoadingScreenPacket>(context.packet())) {
-                if (const auto ignoredLoading = loading->decode(); true) {
-                    if (loading->type() == proto::LoadingScreenType::StartLoadingScreen && handoff->dimensionBridgeActive.load()) {
-                        mCoordinator.clientLoadingStarted(handoff);
-                        return net::Verdict::Forward;
-                    }
-                    if (loading->type() == proto::LoadingScreenType::EndLoadingScreen && handoff->dimensionBridgeActive.load()) {
-                        mCoordinator.clientLoadingEnded(handoff);
-                        return net::Verdict::Forward;
-                    }
-                }
-            }
-        }
-        // Gameplay packets must not reach a backend that is about to release the
-        // player, and must not reach the target before it is bound.
-        if (!context.isCurrentBackend()) return net::Verdict::Defer;
+        if (!context.isCurrentBackend()) return net::Verdict::Drop;
         return net::Verdict::Forward;
     }
 
-    // ---- traffic from the prewarming target ------------------------------
-    if (!fromTarget || context.isCurrentBackend()) return net::Verdict::Forward;
+    // ---- traffic from the target, before and during binding ---------------
+    if (!fromTarget) return net::Verdict::Forward;
 
-    switch (id) {
+    if (!context.isCurrentBackend()) switch (id) {
     case proto::PacketId::ResourcePacksInfo: {
         proto::ResourcePackClientResponsePacket response{proto::ResourcePackResponse::HaveAllPacks};
         sendToLeg(targetLeg, response);
@@ -182,6 +223,45 @@ net::Verdict HandoffInterceptor::onPacket(net::PacketContext& context) {
     case proto::PacketId::ResourcePackStack: {
         proto::ResourcePackClientResponsePacket response{proto::ResourcePackResponse::Completed};
         sendToLeg(targetLeg, response);
+        return net::Verdict::Consumed;
+    }
+    case proto::PacketId::NetworkSettings: {
+        // The target announced its framing and the gateway already switched this
+        // leg's compression, so the replayed login goes out under the new framing.
+        // This is the trigger: StartGame only ever follows a login, so waiting for
+        // it here would deadlock the prewarm.
+        const auto loginBytes = state->login();
+        if (loginBytes.empty()) {
+            mCoordinator.abort(handoff, "no cached login to replay");
+            return net::Verdict::Consumed;
+        }
+        auto wrapped = crosslink::gateway().codecs().wrap(crosslink::Bytes{loginBytes});
+        if (!wrapped) {
+            mCoordinator.abort(handoff, std::format("cannot reuse the cached login: {}", wrapped.error().message));
+            return net::Verdict::Consumed;
+        }
+        auto* login = proto::asOrNull<proto::LoginPacket>(**wrapped);
+        if (login == nullptr) {
+            mCoordinator.abort(handoff, "the cached login is not a LoginPacket");
+            return net::Verdict::Consumed;
+        }
+        // The typed view is lazy: without decoding, the connection request the
+        // re-signer reads is still empty.
+        if (auto decoded = login->decode(); !decoded) {
+            mCoordinator.abort(handoff, std::format("cannot decode the cached login: {}", decoded.error().message));
+            return net::Verdict::Consumed;
+        }
+        const auto& identity = session.identity();
+        if (auto resigned = login->resign(
+                session.gatewayKeyPair(),
+                identity.xuid.empty() ? std::nullopt : std::optional{mConfig.deviceCarrierPrefix + identity.xuid},
+                identity.xuid.empty() ? std::nullopt : std::optional{mConfig.xuidCarrierPrefix + identity.xuid}
+            );
+            !resigned) {
+            mCoordinator.abort(handoff, std::format("cannot re-sign the login for '{}': {}", handoff->target().str(), resigned.error().message));
+            return net::Verdict::Consumed;
+        }
+        sendToLeg(targetLeg, *login);
         return net::Verdict::Consumed;
     }
     case proto::PacketId::StartGame: {
@@ -193,47 +273,36 @@ net::Verdict HandoffInterceptor::onPacket(net::PacketContext& context) {
         }
 
         handoff->targetRuntimeId = startGame->runtimeId();
+        handoff->targetUniqueId = startGame->actorUniqueId();
         handoff->targetDimension = startGame->dimension();
         handoff->targetGameType = startGame->effectiveGameType();
         handoff->targetPosition = startGame->position();
 
-        // Replay the client's login on this leg: the gateway key pair terminates
-        // this leg's encryption too, and the identity carriers tell the trusted
-        // agent on the target who is arriving.
-        const auto loginBytes = state->login();
-        if (loginBytes.empty()) {
-            mCoordinator.abort(handoff, "no cached login to replay");
-            return net::Verdict::Consumed;
-        }
-        auto wrapped = crosslink::gateway().codecs().wrap(crosslink::Bytes{loginBytes});
-        if (!wrapped) {
-            mCoordinator.abort(handoff, std::format("cannot reuse the cached login: {}", wrapped.error().message));
-            return net::Verdict::Consumed;
-        }
-        if (auto* login = proto::asOrNull<proto::LoginPacket>(**wrapped)) {
-            const auto& identity = session.identity();
-            if (auto resigned = login->resign(
-                    session.gatewayKeyPair(),
-                    identity.xuid.empty() ? std::nullopt : std::optional{mConfig.deviceCarrierPrefix + identity.xuid},
-                    identity.xuid.empty() ? std::nullopt : std::optional{mConfig.xuidCarrierPrefix + identity.xuid}
-                );
-                !resigned) {
-                mCoordinator.abort(handoff, std::format("cannot re-sign the login for '{}': {}", handoff->target().str(), resigned.error().message));
-                return net::Verdict::Consumed;
-            }
-            sendToLeg(targetLeg, *login);
-        }
-
-        // Keep the StartGame until the client may see the new world; the binding
-        // phase rewrites its runtime id and sends it in the right order.
+        // Capture StartGame at its actual place in the target stream. The binding
+        // thread releases it only after the source player has been detached.
         handoff->startGamePacket = context.packet().bytes();
+        if (auto queued = handoff->forwardOrQueueTargetPacket(session, crosslink::Bytes{context.packet().bytes()}, true); !queued) {
+            mCoordinator.abort(handoff, queued.error().message);
+            return net::Verdict::Consumed;
+        }
         mCoordinator.targetReady(handoff);
         return net::Verdict::Consumed;
     }
     default:
-        // Everything else from a leg that is not current yet stays invisible.
-        return net::Verdict::Consumed;
+        break;
     }
+
+    // A second login-success status is not a world packet. Target registries,
+    // crafting data and chunks must follow StartGame in their original order.
+    if (id == proto::PacketId::PlayStatus) {
+        if (auto* status = proto::asOrNull<proto::PlayStatusPacket>(context.packet())) {
+            if (auto decoded = status->decode(); decoded && status->isLoginSuccess()) return net::Verdict::Consumed;
+        }
+    }
+    if (auto queued = handoff->forwardOrQueueTargetPacket(session, crosslink::Bytes{context.packet().bytes()}); !queued) {
+        mCoordinator.abort(handoff, queued.error().message);
+    }
+    return net::Verdict::Consumed;
 }
 
 } // namespace crosslink_transfer

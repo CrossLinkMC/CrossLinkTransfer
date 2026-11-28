@@ -5,8 +5,8 @@ CrossLink 网关的**无缝跨服传送插件**。它是 `CrossLink` 独立程�
 ## 在整体架构中的位置
 
 ```
-Bedrock 客户端 ──RakNet── CrossLink 网关 ──RakNet── 大厅 BDS
-                              │  └──RakNet── 子服 BDS（切换时替换）
+Bedrock 客户端 ──NetherNet── CrossLink 网关 ──NetherNet── 大厅 BDS
+                              │  └──NetherNet── 子服 BDS（切换时替换）
                               │
                               ├── CrossLinkTransfer.dll   ← 本仓库（网关侧插件）
                               │

@@ -61,6 +61,14 @@ bool TransferPlugin::enable() {
         plugin
     );
 
+    self.gateway().events().on<crosslink::SessionClosedEvent>(
+        [this](crosslink::SessionClosedEvent& event) {
+            if (event.session) mCoordinator->cancelClosedSession(*event.session);
+        },
+        0,
+        plugin
+    );
+
     mCoordinator->start();
     self.logger().info("enabled");
     return true;

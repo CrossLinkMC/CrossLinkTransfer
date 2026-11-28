@@ -22,7 +22,7 @@ private:
     TransferConfig const& mConfig;
 };
 
-/// Keeps the local player's runtime id stable for the client across backends.
+/// Keeps runtime-id translation consistent with the last delivered StartGame.
 class RuntimeIdInterceptor final : public crosslink::net::PacketInterceptor {
 public:
     [[nodiscard]] crosslink::net::Verdict onPacket(crosslink::net::PacketContext& context) override;

@@ -59,6 +59,58 @@ void Handoff::setTargetLeg(crosslink::net::ConnectionPtr leg) {
     mTargetLeg = std::move(leg);
 }
 
+crosslink::Result<> Handoff::forwardOrQueueTargetPacket(
+    crosslink::net::PlayerSession& session, crosslink::Bytes packet, bool startGame
+) {
+    std::lock_guard lock{mMutex};
+    if (finished()) return {};
+    if (!mTargetPacketsReleased) {
+        constexpr std::size_t maxPackets = 4096;
+        constexpr std::size_t maxBytes = 64u * 1024u * 1024u;
+        if (mTargetPackets.size() >= maxPackets || packet.size() > maxBytes - mTargetPacketBytes) {
+            return std::unexpected(crosslink::Error{"the target world data exceeded the prewarm queue"});
+        }
+        mTargetPacketBytes += packet.size();
+        mTargetPackets.emplace_back(std::move(packet), startGame);
+        return {};
+    }
+    auto sent = transferSession(session)->deliverWorldPacket(std::move(packet), startGame);
+    if (sent && startGame) startGameDelivered.store(true);
+    return sent;
+}
+
+crosslink::Result<std::size_t> Handoff::releaseTargetPackets(crosslink::net::PlayerSession& session) {
+    std::lock_guard lock{mMutex};
+    std::size_t released = 0;
+    for (auto const& [packet, startGame] : mTargetPackets) {
+        if (startGame) {
+            auto state = transferSession(session);
+            const auto previous = state->clientRuntimeId();
+            state->setRuntimeIds(targetRuntimeId, targetRuntimeId);
+            state->setClientUniqueId(targetUniqueId);
+            log().info(
+                "handoff {}: adopting target runtime id {} (previous client id {})",
+                operationId(), targetRuntimeId, previous
+            );
+        }
+        auto sent = transferSession(session)->deliverWorldPacket(packet, startGame);
+        if (!sent) return std::unexpected(sent.error());
+        ++released;
+        if (startGame) startGameDelivered.store(true);
+    }
+    mTargetPackets.clear();
+    mTargetPacketBytes = 0;
+    mTargetPacketsReleased = true;
+    return released;
+}
+
+void Handoff::clearTargetPackets() {
+    std::lock_guard lock{mMutex};
+    mTargetPackets.clear();
+    mTargetPacketBytes = 0;
+    mTargetPacketsReleased = true;
+}
+
 void Handoff::extendDeadline(std::chrono::seconds window) noexcept {
     mDeadline.store(std::chrono::steady_clock::now() + window);
 }
@@ -213,6 +265,7 @@ void HandoffCoordinator::runBindPhase(std::shared_ptr<Handoff> handoff) {
         return;
     }
     auto state = transferSession(*session);
+    if (handoff->finished()) return;
 
     // 1. Freeze the player on the source, so nothing mutates state twice.
     if (mConfig.freezeSourcePlayer) {
@@ -229,6 +282,7 @@ void HandoffCoordinator::runBindPhase(std::shared_ptr<Handoff> handoff) {
         }
     }
 
+    if (handoff->finished()) return;
     // 2. Let the source save and release the player.
     if (const auto sourceAgent = agentFor(handoff->source())) {
         auto payload = crosslink::control::Json::object();
@@ -237,6 +291,7 @@ void HandoffCoordinator::runBindPhase(std::shared_ptr<Handoff> handoff) {
         payload[std::string{protocol::fields::target}] = handoff->target().str();
         callAgent(sourceAgent, protocol::handoffDetach, std::move(payload), *handoff);
     }
+    if (handoff->finished()) return;
     handoff->setPhase(HandoffPhase::Detached);
 
     // 3. Make the target the current backend and drop the source leg.
@@ -250,13 +305,20 @@ void HandoffCoordinator::runBindPhase(std::shared_ptr<Handoff> handoff) {
     session->setCurrentBackend(targetLeg);
     if (sourceLeg) session->closeBackend(sourceLeg);
 
-    state->setBackendRuntimeId(handoff->targetRuntimeId);
+    auto cleared = state->clearWorldEntities();
+    if (!cleared) {
+        abort(handoff, std::format("cannot clear source world entities: {}", cleared.error().message));
+        return;
+    }
+    log().debug("handoff {}: removed {} source world entities", handoff->operationId(), *cleared);
+
     state->setClientGameType(handoff->targetGameType);
 
     // 4. If the target spawned the player in another dimension, the client has to
     //    load it before it will accept the target's world.
     const auto clientDimension = state->clientDimension();
     if (clientDimension != handoff->targetDimension) {
+        state->beginDimensionLoad(handoff->targetDimension, std::nullopt);
         crosslink::proto::ChangeDimensionPacket changeDimension{handoff->targetDimension, handoff->targetPosition, false};
         if (auto sent = session->sendToClient(changeDimension, false); !sent) {
             abort(handoff, std::format("cannot start the client dimension load: {}", sent.error().message));
@@ -273,26 +335,21 @@ void HandoffCoordinator::runBindPhase(std::shared_ptr<Handoff> handoff) {
         );
     }
 
-    // 5. Hand the client the target's world entry, then tell the target the client
-    //    finished spawning and replay its init packets.
-    if (!handoff->startGamePacket.empty()) {
-        auto startGame = mGateway.codecs().wrap(crosslink::Bytes{handoff->startGamePacket});
-        if (startGame) {
-            auto& packet = **startGame;
-            if (auto sent = session->sendToClient(packet, false); !sent) {
-                abort(handoff, std::format("cannot deliver the target StartGame: {}", sent.error().message));
-                return;
-            }
-            handoff->startGameDelivered.store(true);
-        } else {
-            log().warn("handoff {}: cannot reuse the target StartGame: {}", handoff->operationId(), startGame.error().message);
-            (void)session->sendToClient(crosslink::ByteSpan{handoff->startGamePacket}, false);
-            handoff->startGameDelivered.store(true);
-        }
+    // 5. Release the target's world entry and dependent packets in arrival order.
+    //    Prewarming packets could not be forwarded by the core while this leg was
+    //    not current, and later chunks may already be arriving on another thread.
+    auto released = handoff->releaseTargetPackets(*session);
+    if (!released) {
+        abort(handoff, std::format("cannot deliver the target world data: {}", released.error().message));
+        return;
     }
+    log().debug("handoff {}: released {} ordered target packet(s)", handoff->operationId(), *released);
 
     crosslink::proto::SetLocalPlayerAsInitializedPacket initialized{handoff->targetRuntimeId};
-    (void)session->sendToBackend(initialized, false);
+    if (auto sent = session->sendToBackend(initialized, false); !sent) {
+        abort(handoff, std::format("cannot initialize the target player: {}", sent.error().message));
+        return;
+    }
 
     for (const auto id : {
              crosslink::proto::PacketId::ClientCacheStatus,
@@ -303,17 +360,16 @@ void HandoffCoordinator::runBindPhase(std::shared_ptr<Handoff> handoff) {
         const auto cached = state->clientInitPackets();
         const auto found = cached.find(id);
         if (found == cached.end()) continue;
-        (void)session->sendToBackend(crosslink::ByteSpan{found->second}, false);
+        if (auto sent = session->sendToBackend(crosslink::ByteSpan{found->second}, false); !sent) {
+            abort(handoff, std::format("cannot replay a client initialization packet: {}", sent.error().message));
+            return;
+        }
     }
 
     crosslink::proto::LoadingScreenPacket loadingEnd{crosslink::proto::LoadingScreenType::EndLoadingScreen};
-    (void)session->sendToBackend(loadingEnd, false);
-
-    if (handoff->targetGameType != crosslink::GameType::Undefined) {
-        crosslink::proto::SetPlayerGameTypePacket gameType{handoff->targetGameType};
-        (void)session->sendToClient(gameType, false);
-        crosslink::proto::SetPlayerInventoryOptionsPacket inventory{handoff->targetGameType};
-        (void)session->sendToClient(inventory, false);
+    if (auto sent = session->sendToBackend(loadingEnd, false); !sent) {
+        abort(handoff, std::format("cannot finish target loading: {}", sent.error().message));
+        return;
     }
 
     if (!handoff->dimensionBridgeActive.load()) runCommitPhase(handoff);
@@ -353,7 +409,31 @@ void HandoffCoordinator::runCommitPhase(std::shared_ptr<Handoff> handoff) {
         payload[std::string{protocol::fields::xuid}] = session->identity().xuid;
         payload[std::string{protocol::fields::playerName}] = session->identity().name;
         payload[std::string{protocol::fields::source}] = handoff->source().str();
-        callAgent(targetAgent, protocol::handoffCommit, std::move(payload), *handoff);
+        const auto reply = callAgent(targetAgent, protocol::handoffCommit, std::move(payload), *handoff);
+        if (!reply.value("accepted", false)) {
+            abort(handoff, reply.value("reason", std::string{"the target agent did not confirm commit"}));
+            return;
+        }
+        if (reply.contains("playerGameType")) {
+            const auto gameType = static_cast<crosslink::GameType>(reply.value("playerGameType", -1));
+            if (gameType != crosslink::GameType::Undefined && gameType != crosslink::GameType::Default) {
+                if (auto sent = transferSession(*session)->synchronizeGameType(gameType); !sent) {
+                    abort(handoff, sent.error().message);
+                    return;
+                }
+                log().info("handoff {}: synchronized actual target game type {}", handoff->operationId(), static_cast<int>(gameType));
+            }
+        }
+        if (reply.contains("interactionAbilities")) {
+            log().info(
+                "handoff {}: target permission {}, interaction abilities {} -> {}, rebuilt {}",
+                handoff->operationId(),
+                reply.value("permissionLevel", -1),
+                reply.value("interactionAbilitiesBefore", std::string{}),
+                reply.value("interactionAbilities", std::string{}),
+                reply.value("permissionsRebuilt", false)
+            );
+        }
     }
 
     handoff->setPhase(HandoffPhase::Completed);
@@ -372,6 +452,7 @@ void HandoffCoordinator::abort(std::shared_ptr<Handoff> const& handoff, std::str
     handoff->setPhase(HandoffPhase::Aborted);
 
     log().warn("handoff {}: aborted in phase '{}': {}", handoff->operationId(), phaseName(handoff->phase()), reason);
+    handoff->clearTargetPackets();
 
     const auto session = handoff->session();
     if (session) {
@@ -398,6 +479,14 @@ void HandoffCoordinator::abort(std::shared_ptr<Handoff> const& handoff, std::str
             callAgent(sourceAgent, protocol::handoffAbort, std::move(payload), *handoff);
         }
     }
+    retire(handoff);
+}
+
+void HandoffCoordinator::cancelClosedSession(crosslink::net::PlayerSession& session) {
+    const auto handoff = activeFor(session);
+    if (!handoff) return;
+    handoff->setPhase(HandoffPhase::Aborted);
+    handoff->clearTargetPackets();
     retire(handoff);
 }
 

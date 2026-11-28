@@ -5,19 +5,19 @@
 #include <crosslink/CrossLink.hpp>
 
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
+#include <utility>
 
 namespace crosslink_transfer {
 
 /// Everything this plugin remembers about one player session.
 ///
-/// It outlives any single handoff: the client keeps the runtime id it was first
-/// shown, while every backend assigns its own, so the mapping has to stay for as
-/// long as the session does. The cached login material is what makes replaying a
-/// login on a second backend possible at all.
+/// Runtime identities follow each delivered StartGame; login material is cached across handoffs.
 class TransferSession {
 public:
     explicit TransferSession(crosslink::net::PlayerSessionPtr session);
@@ -37,15 +37,24 @@ public:
     [[nodiscard]] bool replayable() const;
 
     // ---- runtime id / world mapping ------------------------------------
-    void setClientRuntimeId(std::uint64_t runtimeId);
+    void setRuntimeIds(std::uint64_t clientRuntimeId, std::uint64_t backendRuntimeId);
+    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> runtimeIds() const;
     [[nodiscard]] std::uint64_t clientRuntimeId() const;
-    void setBackendRuntimeId(std::uint64_t runtimeId);
-    [[nodiscard]] std::uint64_t backendRuntimeId() const;
 
     void setClientDimension(std::int32_t dimension);
     [[nodiscard]] std::int32_t clientDimension() const;
     void setClientGameType(crosslink::GameType gameType);
     [[nodiscard]] crosslink::GameType clientGameType() const;
+    [[nodiscard]] crosslink::Result<> synchronizeGameType(crosslink::GameType gameType);
+
+    [[nodiscard]] crosslink::Result<std::size_t> clearWorldEntities();
+    void setClientUniqueId(std::int64_t uniqueId);
+    [[nodiscard]] crosslink::Result<> deliverWorldPacket(
+        crosslink::Bytes packet, bool startGame = false, crosslink::ServerId source = {}
+    );
+    void beginDimensionLoad(std::int32_t dimension, std::optional<std::uint32_t> loadingScreenId);
+    [[nodiscard]] crosslink::Result<bool> handleLoadingScreen(crosslink::proto::LoadingScreenPacket& packet);
+    [[nodiscard]] bool dimensionLoadActive() const;
 
     // ---- handoff --------------------------------------------------------
     [[nodiscard]] bool handoffActive() const;
@@ -63,6 +72,15 @@ private:
     std::uint64_t                                       mBackendRuntimeId{};
     std::int32_t                                        mClientDimension{};
     crosslink::GameType                                 mClientGameType{crosslink::GameType::Undefined};
+    bool                                               mDimensionLoadActive{};
+    bool                                               mLoadingScreenStarted{};
+    std::optional<std::uint32_t>                       mLoadingScreenId;
+    std::deque<crosslink::Bytes>                       mBeforeLoadingStart;
+    std::deque<crosslink::Bytes>                       mDeferredActors;
+    std::size_t                                        mDimensionQueuedBytes{};
+    std::size_t                                        mActorSpawnsLogged{};
+    std::int64_t                                       mClientUniqueId{};
+    std::set<std::int64_t>                             mVisibleActors;
     std::shared_ptr<Handoff>                            mHandoff;
 };
 

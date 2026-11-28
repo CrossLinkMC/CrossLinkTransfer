@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -55,6 +56,12 @@ public:
     void                       setPhase(HandoffPhase phase) noexcept { mPhase.store(phase); }
     [[nodiscard]] bool         finished() const noexcept;
 
+    [[nodiscard]] crosslink::Result<> forwardOrQueueTargetPacket(
+        crosslink::net::PlayerSession& session, crosslink::Bytes packet, bool startGame = false
+    );
+    [[nodiscard]] crosslink::Result<std::size_t> releaseTargetPackets(crosslink::net::PlayerSession& session);
+    void clearTargetPackets();
+
     [[nodiscard]] crosslink::net::ConnectionPtr targetLeg() const;
     void                                        setTargetLeg(crosslink::net::ConnectionPtr leg);
 
@@ -67,11 +74,12 @@ public:
 
     // World state captured from the target's StartGame.
     std::uint64_t          targetRuntimeId{};
+    std::int64_t           targetUniqueId{};
     std::int32_t           targetDimension{};
     crosslink::GameType    targetGameType{crosslink::GameType::Undefined};
     crosslink::Vec3        targetPosition{};
-    /// The target's StartGame, already rewritten to the runtime id the client
-    /// knows, held until the client may see the new world.
+    /// The target's unmodified StartGame, held until the client may see the new
+    /// world; its runtime id becomes the client's id when the packet is sent.
     crosslink::Bytes       startGamePacket;
     /// Set while the client is being walked through a dimension load.
     std::optional<std::uint32_t> loadingScreenId{};
@@ -87,6 +95,9 @@ private:
     std::atomic<HandoffPhase>                    mPhase{HandoffPhase::Idle};
     mutable std::mutex                           mMutex;
     crosslink::net::ConnectionPtr                mTargetLeg;
+    std::deque<std::pair<crosslink::Bytes, bool>> mTargetPackets;
+    std::size_t                                  mTargetPacketBytes{};
+    bool                                         mTargetPacketsReleased{};
     std::string                                  mFailure;
     std::atomic<std::chrono::steady_clock::time_point> mDeadline{std::chrono::steady_clock::now()};
 };
@@ -118,6 +129,7 @@ public:
 
     /// Rolls a handoff back to the source server. Idempotent.
     void abort(std::shared_ptr<Handoff> const& handoff, std::string reason);
+    void cancelClosedSession(crosslink::net::PlayerSession& session);
 
     [[nodiscard]] std::shared_ptr<Handoff> activeFor(crosslink::net::PlayerSession& session) const;
     [[nodiscard]] std::vector<std::shared_ptr<Handoff>> active() const;
