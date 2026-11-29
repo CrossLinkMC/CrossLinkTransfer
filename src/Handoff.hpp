@@ -86,6 +86,8 @@ public:
     std::atomic_bool       dimensionBridgeActive{false};
     std::atomic_bool       clientLoadingStarted{false};
     std::atomic_bool       startGameDelivered{false};
+    std::atomic_bool       bindingComplete{false};
+    std::atomic_bool       commitStarted{false};
 
 private:
     std::string                                  mOperationId;

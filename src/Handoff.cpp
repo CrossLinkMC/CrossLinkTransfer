@@ -317,16 +317,19 @@ void HandoffCoordinator::runBindPhase(std::shared_ptr<Handoff> handoff) {
     // 4. If the target spawned the player in another dimension, the client has to
     //    load it before it will accept the target's world.
     const auto clientDimension = state->clientDimension();
+    state->resetDimensionLoad();
     if (clientDimension != handoff->targetDimension) {
-        state->beginDimensionLoad(handoff->targetDimension, std::nullopt);
+        static std::atomic_uint32_t nextLoadingScreenId{0x80000000u};
+        handoff->loadingScreenId = nextLoadingScreenId.fetch_add(1);
+        handoff->dimensionBridgeActive.store(true);
+        handoff->setPhase(HandoffPhase::WaitingForLoadingScreen);
+        state->beginDimensionLoad(handoff->targetDimension, handoff->loadingScreenId, true);
         crosslink::proto::ChangeDimensionPacket changeDimension{handoff->targetDimension, handoff->targetPosition, false};
+        changeDimension.setLoadingScreenId(handoff->loadingScreenId);
         if (auto sent = session->sendToClient(changeDimension, false); !sent) {
             abort(handoff, std::format("cannot start the client dimension load: {}", sent.error().message));
             return;
         }
-        state->setClientDimension(handoff->targetDimension);
-        handoff->dimensionBridgeActive.store(true);
-        handoff->setPhase(HandoffPhase::WaitingForLoadingScreen);
         log().info(
             "handoff {}: bridging dimension {} -> {}",
             handoff->operationId(),
@@ -372,6 +375,7 @@ void HandoffCoordinator::runBindPhase(std::shared_ptr<Handoff> handoff) {
         return;
     }
 
+    handoff->bindingComplete.store(true);
     if (!handoff->dimensionBridgeActive.load()) runCommitPhase(handoff);
 }
 
@@ -387,11 +391,11 @@ void HandoffCoordinator::clientLoadingEnded(std::shared_ptr<Handoff> const& hand
     handoff->dimensionBridgeActive.store(false);
     handoff->clientLoadingStarted.store(false);
     log().debug("handoff {}: the client finished loading", handoff->operationId());
-    std::thread([this, handoff] { runCommitPhase(handoff); }).detach();
+    if (handoff->bindingComplete.load()) std::thread([this, handoff] { runCommitPhase(handoff); }).detach();
 }
 
 void HandoffCoordinator::runCommitPhase(std::shared_ptr<Handoff> handoff) {
-    if (handoff->finished()) return;
+    if (handoff->finished() || handoff->commitStarted.exchange(true)) return;
     const auto session = handoff->session();
     if (!session) {
         retire(handoff);

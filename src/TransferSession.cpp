@@ -68,6 +68,7 @@ bool TransferSession::replayable() const {
 
 void TransferSession::setRuntimeIds(std::uint64_t clientRuntimeId, std::uint64_t backendRuntimeId) {
     std::lock_guard lock{mMutex};
+    if (mInitialClientRuntimeId == 0) mInitialClientRuntimeId = clientRuntimeId;
     mClientRuntimeId = clientRuntimeId;
     mBackendRuntimeId = backendRuntimeId;
 }
@@ -82,6 +83,11 @@ std::uint64_t TransferSession::clientRuntimeId() const {
     return mClientRuntimeId;
 }
 
+std::uint64_t TransferSession::initialClientRuntimeId() const {
+    std::lock_guard lock{mMutex};
+    return mInitialClientRuntimeId;
+}
+
 void TransferSession::setClientDimension(std::int32_t dimension) {
     std::lock_guard lock{mMutex};
     mClientDimension = dimension;
@@ -94,16 +100,25 @@ std::int32_t TransferSession::clientDimension() const {
 
 void TransferSession::setClientGameType(crosslink::GameType gameType) {
     std::lock_guard lock{mMutex};
-    mClientGameType = gameType;
+    mPlayerGameType = gameType;
+    mClientGameType = gameType == crosslink::GameType::Default ? mLevelGameType : gameType;
+}
+
+void TransferSession::setClientInputTick(std::uint64_t tick) {
+    std::lock_guard lock{mMutex};
+    mClientInputTick = tick;
 }
 
 crosslink::Result<> TransferSession::synchronizeGameType(crosslink::GameType gameType) {
     std::lock_guard lock{mMutex};
     const auto session = mSession.lock();
     if (!session) return std::unexpected(crosslink::Error{"the player session disappeared"});
+    if (gameType == crosslink::GameType::Default) gameType = mLevelGameType;
     crosslink::proto::SetPlayerGameTypePacket mode{gameType};
+    crosslink::proto::UpdatePlayerGameTypePacket update{gameType, mClientUniqueId, mClientInputTick};
     crosslink::proto::SetPlayerInventoryOptionsPacket inventory{gameType};
     CROSSLINK_PROPAGATE(session->sendToClient(mode));
+    CROSSLINK_PROPAGATE(session->sendToClient(update));
     CROSSLINK_PROPAGATE(session->sendToClient(inventory));
     mClientGameType = gameType;
     return {};
@@ -114,15 +129,44 @@ crosslink::GameType TransferSession::clientGameType() const {
     return mClientGameType;
 }
 
-void TransferSession::beginDimensionLoad(std::int32_t dimension, std::optional<std::uint32_t> loadingScreenId) {
+void TransferSession::beginDimensionLoad(
+    std::int32_t dimension, std::optional<std::uint32_t> loadingScreenId, bool gatewayInitiated
+) {
     std::lock_guard lock{mMutex};
     mClientDimension = dimension;
     mDimensionLoadActive = true;
+    mGatewayDimensionLoad = gatewayInitiated;
+    mGatewayDimensionAckPending = gatewayInitiated;
     mLoadingScreenStarted = false;
     mLoadingScreenId = loadingScreenId;
+    if (gatewayInitiated) mLastGatewayLoadingScreenId = loadingScreenId;
     mBeforeLoadingStart.clear();
     mDeferredActors.clear();
     mDimensionQueuedBytes = 0;
+}
+
+void TransferSession::resetDimensionLoad() {
+    std::lock_guard lock{mMutex};
+    mDimensionLoadActive = false;
+    mGatewayDimensionLoad = false;
+    mGatewayDimensionAckPending = false;
+    mLoadingScreenStarted = false;
+    mLoadingScreenId.reset();
+    mBeforeLoadingStart.clear();
+    mDeferredActors.clear();
+    mDimensionQueuedBytes = 0;
+}
+
+bool TransferSession::consumeGatewayDimensionAck() {
+    std::lock_guard lock{mMutex};
+    if (!mGatewayDimensionAckPending && !mGatewayDimensionLoad) return false;
+    mGatewayDimensionAckPending = false;
+    return true;
+}
+
+bool TransferSession::gatewayDimensionLoadActive() const {
+    std::lock_guard lock{mMutex};
+    return mDimensionLoadActive && mGatewayDimensionLoad;
 }
 
 bool TransferSession::dimensionLoadActive() const {
@@ -162,6 +206,10 @@ crosslink::Result<> TransferSession::deliverWorldPacket(crosslink::Bytes bytes, 
     if (auto* change = asOrNull<ChangeDimensionPacket>(packet)) {
         if (auto decoded = change->decode(); !decoded) return std::unexpected(decoded.error());
         if (change->dimension() != mClientDimension) {
+            session->gateway().logger().debug(
+                "session {}: backend dimension {} -> {} (loading id {})",
+                session->id().str(), mClientDimension, change->dimension(), change->loadingScreenId().value_or(0)
+            );
             beginDimensionLoad(change->dimension(), change->loadingScreenId());
         }
     }
@@ -186,6 +234,38 @@ crosslink::Result<> TransferSession::deliverWorldPacket(crosslink::Bytes bytes, 
             mDimensionQueuedBytes += bytes.size();
             queue->push_back(std::move(bytes));
             return {};
+        }
+    }
+
+    bool worldDefaultChanged = false;
+    if (startGame) {
+        if (auto* world = asOrNull<StartGamePacket>(packet)) {
+            CROSSLINK_PROPAGATE(world->decode());
+            mLevelGameType = world->levelGameType();
+            mPlayerGameType = world->gameType();
+            mClientGameType = world->effectiveGameType();
+        }
+    } else if (auto* level = asOrNull<SetDefaultGameTypePacket>(packet)) {
+        CROSSLINK_PROPAGATE(level->decode());
+        mLevelGameType = level->gameType();
+        worldDefaultChanged = mPlayerGameType == crosslink::GameType::Default;
+    } else if (auto* update = asOrNull<UpdatePlayerGameTypePacket>(packet)) {
+        CROSSLINK_PROPAGATE(update->decode());
+        if (update->uniqueId() == mClientUniqueId) {
+            setClientGameType(update->gameType());
+            if (update->gameType() != mClientGameType) {
+                update->setGameType(mClientGameType);
+                CROSSLINK_PROPAGATE(update->encode());
+                bytes = update->bytes();
+            }
+        }
+    } else if (auto* mode = asOrNull<SetPlayerGameTypePacket>(packet)) {
+        CROSSLINK_PROPAGATE(mode->decode());
+        setClientGameType(mode->gameType());
+        if (mode->gameType() != mClientGameType) {
+            mode->setGameType(mClientGameType);
+            CROSSLINK_PROPAGATE(mode->encode());
+            bytes = mode->bytes();
         }
     }
 
@@ -215,21 +295,28 @@ crosslink::Result<> TransferSession::deliverWorldPacket(crosslink::Bytes bytes, 
         );
     }
     if (startGame) {
-        SetPlayerGameTypePacket mode{mClientGameType};
-        SetPlayerInventoryOptionsPacket inventory{mClientGameType};
         if (mClientGameType != crosslink::GameType::Undefined && mClientGameType != crosslink::GameType::Default) {
-            CROSSLINK_PROPAGATE(session->sendToClient(mode));
+            CROSSLINK_PROPAGATE(synchronizeGameType(mClientGameType));
+        }
+    } else if (worldDefaultChanged) {
+        CROSSLINK_PROPAGATE(synchronizeGameType(mLevelGameType));
+    } else if (auto* update = asOrNull<UpdatePlayerGameTypePacket>(packet)) {
+        if (update->uniqueId() == mClientUniqueId) {
+            SetPlayerInventoryOptionsPacket inventory{mClientGameType};
             CROSSLINK_PROPAGATE(session->sendToClient(inventory));
         }
-    } else if (auto* mode = asOrNull<SetPlayerGameTypePacket>(packet)) {
-        CROSSLINK_PROPAGATE(mode->decode());
-        mClientGameType = mode->gameType();
+    } else if (asOrNull<SetPlayerGameTypePacket>(packet)) {
         session->gateway().logger().debug(
             "session {}: delivered target game type {} from '{}'",
             session->id().str(), static_cast<int>(mClientGameType), session->currentServer().str()
         );
         SetPlayerInventoryOptionsPacket inventory{mClientGameType};
         CROSSLINK_PROPAGATE(session->sendToClient(inventory));
+    } else if (packet.id() == PacketId::UpdateAbilities || packet.id() == PacketId::UpdateAdventureSettings) {
+        if (mClientGameType != crosslink::GameType::Undefined && mClientGameType != crosslink::GameType::Default) {
+            SetPlayerInventoryOptionsPacket inventory{mClientGameType};
+            CROSSLINK_PROPAGATE(session->sendToClient(inventory));
+        }
     } else if (auto* respawn = asOrNull<RespawnPacket>(packet)) {
         CROSSLINK_PROPAGATE(respawn->decode());
         if (!mDimensionLoadActive && respawn->state() == RespawnState::ReadyToSpawn && mBackendRuntimeId != 0) {
@@ -240,25 +327,34 @@ crosslink::Result<> TransferSession::deliverWorldPacket(crosslink::Bytes bytes, 
     return {};
 }
 
-crosslink::Result<bool> TransferSession::handleLoadingScreen(crosslink::proto::LoadingScreenPacket& packet) {
+crosslink::Result<LoadingScreenResult> TransferSession::handleLoadingScreen(crosslink::proto::LoadingScreenPacket& packet) {
     std::lock_guard lock{mMutex};
     CROSSLINK_PROPAGATE(packet.decode());
-    if (!mDimensionLoadActive) return false;
     const auto id = packet.loadingScreenId();
-    if (mLoadingScreenId && id && *mLoadingScreenId != *id) return false;
+    if (!mDimensionLoadActive) {
+        if (id && mLastGatewayLoadingScreenId == id) return LoadingScreenResult::Ignored;
+        return LoadingScreenResult::Forward;
+    }
+    if (mLoadingScreenId && id && *mLoadingScreenId != *id) return LoadingScreenResult::Ignored;
     using crosslink::proto::LoadingScreenType;
     if (packet.type() != LoadingScreenType::StartLoadingScreen && packet.type() != LoadingScreenType::EndLoadingScreen) {
-        return false;
+        return LoadingScreenResult::Forward;
     }
     const auto session = mSession.lock();
     if (!session) return std::unexpected(crosslink::Error{"the player session disappeared"});
-    CROSSLINK_PROPAGATE(session->sendToBackend(packet));
+    if (!mGatewayDimensionLoad) CROSSLINK_PROPAGATE(session->sendToBackend(packet));
+    session->gateway().logger().debug(
+        "session {}: dimension {} loading {} (id {}, gateway {})",
+        session->id().str(), mClientDimension, static_cast<int>(packet.type()), id.value_or(0), mGatewayDimensionLoad
+    );
     auto pending = std::move(mBeforeLoadingStart);
     mBeforeLoadingStart.clear();
-    if (packet.type() == LoadingScreenType::StartLoadingScreen) {
+    const bool started = packet.type() == LoadingScreenType::StartLoadingScreen;
+    if (started) {
         mLoadingScreenStarted = true;
     } else {
         mDimensionLoadActive = false;
+        mGatewayDimensionLoad = false;
         mLoadingScreenStarted = false;
         mLoadingScreenId.reset();
         while (!mDeferredActors.empty()) {
@@ -270,7 +366,7 @@ crosslink::Result<bool> TransferSession::handleLoadingScreen(crosslink::proto::L
         mDimensionQueuedBytes -= bytes.size();
         CROSSLINK_PROPAGATE(deliverWorldPacket(std::move(bytes)));
     }
-    return true;
+    return started ? LoadingScreenResult::Started : LoadingScreenResult::Ended;
 }
 
 bool TransferSession::handoffActive() const {

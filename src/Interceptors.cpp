@@ -48,6 +48,11 @@ net::Verdict LoginCaptureInterceptor::onPacket(net::PacketContext& context) {
     auto state = transferSession(context.session());
     const auto id = context.id();
 
+    if (id == proto::PacketId::PlayerAuthInput) {
+        if (const auto tick = proto::playerAuthInputTick(context.packet())) state->setClientInputTick(*tick);
+        return net::Verdict::Forward;
+    }
+
     if (id == proto::PacketId::RequestNetworkSettings) {
         state->cacheNetworkSettingsRequest(context.packet().bytes());
         return net::Verdict::Forward;
@@ -88,9 +93,68 @@ net::Verdict RuntimeIdInterceptor::onPacket(net::PacketContext& context) {
         }
     }
     const auto [clientId, backendId] = state->runtimeIds();
+    auto& packet = context.packet();
+    if (context.flow() == net::Flow::ToBackend && backendId != 0) {
+        if (auto* action = proto::asOrNull<proto::PlayerActionPacket>(packet)) {
+            if (!action->decode()) return net::Verdict::Drop;
+            const auto original = action->runtimeId();
+            if (original == clientId || original == state->initialClientRuntimeId()) {
+                action->setRuntimeId(backendId);
+                if (!action->encode()) return net::Verdict::Drop;
+            }
+            if (action->isDimensionChangeAck()) {
+                log().debug(
+                    "session {}: dimension acknowledgement runtime {} -> {} on '{}'",
+                    context.session().id().str(), original, action->runtimeId(), context.server().str()
+                );
+            }
+            return net::Verdict::Forward;
+        }
+        if (auto* initialized = proto::asOrNull<proto::SetLocalPlayerAsInitializedPacket>(packet)) {
+            if (!initialized->decode()) return net::Verdict::Drop;
+            if (initialized->runtimeId() == clientId || initialized->runtimeId() == state->initialClientRuntimeId()) {
+                initialized->setRuntimeId(backendId);
+                if (!initialized->encode()) return net::Verdict::Drop;
+            }
+            return net::Verdict::Forward;
+        }
+        if (auto* respawn = proto::asOrNull<proto::RespawnPacket>(packet)) {
+            if (!respawn->decode()) return net::Verdict::Drop;
+            if (respawn->runtimeId() == clientId || respawn->runtimeId() == state->initialClientRuntimeId()) {
+                respawn->setRuntimeId(backendId);
+                if (!respawn->encode()) return net::Verdict::Drop;
+            }
+            return net::Verdict::Forward;
+        }
+    }
+    if (context.flow() == net::Flow::ToBackend && context.id() == proto::PacketId::Interact) {
+        if (auto* interact = proto::asOrNull<proto::RuntimeIdPacket>(packet)) {
+            const auto inventoryOpen = interact->isInventoryOpen();
+            if (!inventoryOpen) return net::Verdict::Drop;
+            if (*inventoryOpen && backendId != 0) {
+                const auto original = interact->runtimeId();
+                if (!original) return net::Verdict::Drop;
+                // Opening the player's inventory never targets another actor.
+                if (*original != backendId && !interact->setRuntimeId(backendId)) return net::Verdict::Drop;
+                log().debug(
+                    "session {}: inventory open target {} -> {} on '{}'",
+                    context.session().id().str(), *original, backendId, context.server().str()
+                );
+                return net::Verdict::Forward;
+            }
+        }
+    }
+    if (context.flow() == net::Flow::ToBackend && backendId != 0 && clientId == backendId
+        && (context.id() == proto::PacketId::Animate || context.id() == proto::PacketId::MobEquipment
+            || context.id() == proto::PacketId::MovePlayer)) {
+        if (auto* runtime = proto::asOrNull<proto::RuntimeIdPacket>(packet)) {
+            const auto id = runtime->runtimeId();
+            if (id && *id == state->initialClientRuntimeId() && *id != backendId
+                && !runtime->setRuntimeId(backendId)) return net::Verdict::Drop;
+        }
+    }
     if (clientId == 0 || backendId == 0 || clientId == backendId) return net::Verdict::Forward;
 
-    auto& packet = context.packet();
     const auto from = context.flow() == net::Flow::ToClient ? backendId : clientId;
     const auto to = context.flow() == net::Flow::ToClient ? clientId : backendId;
 
@@ -167,17 +231,33 @@ net::Verdict HandoffInterceptor::onPacket(net::PacketContext& context) {
                 log().warn("session {}: loading-screen handling failed: {}", session.id().str(), handled.error().message);
                 return net::Verdict::Drop;
             }
-            if (*handled) {
+            if (*handled != LoadingScreenResult::Forward) {
                 if (handoff && handoff->dimensionBridgeActive.load()) {
-                    if (loading->type() == proto::LoadingScreenType::StartLoadingScreen) {
+                    if (*handled == LoadingScreenResult::Started) {
                         mCoordinator.clientLoadingStarted(handoff);
-                    } else if (loading->type() == proto::LoadingScreenType::EndLoadingScreen) {
+                    } else if (*handled == LoadingScreenResult::Ended) {
                         mCoordinator.clientLoadingEnded(handoff);
                     }
                 }
                 return net::Verdict::Consumed;
             }
         }
+    }
+
+    if (context.flow() == net::Flow::ToBackend) {
+        if (auto* action = proto::asOrNull<proto::PlayerActionPacket>(context.packet())) {
+            if (!action->decode()) return net::Verdict::Drop;
+            if (action->isDimensionChangeAck() && state->consumeGatewayDimensionAck()) return net::Verdict::Consumed;
+        }
+        if (auto* request = proto::asOrNull<proto::SubChunkRequestPacket>(context.packet())) {
+            if (!request->decode()) return net::Verdict::Drop;
+            if (request->dimension() != state->clientDimension()) {
+                request->setDimension(state->clientDimension());
+                if (!request->encode()) return net::Verdict::Drop;
+            }
+            return net::Verdict::Forward;
+        }
+        if (state->gatewayDimensionLoadActive()) return net::Verdict::Drop;
     }
 
     if (!handoff || handoff->finished()) {

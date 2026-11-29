@@ -102,6 +102,7 @@ void TransferPlugin::onSessionOpened(crosslink::SessionOpenedEvent& event) {
     auto plugin = std::static_pointer_cast<crosslink::plugin::Plugin>(crosslink::plugin::NativePlugin::current());
     auto& pipeline = event.session->pipeline();
 
+    pipeline.add(crosslink::net::Flow::ToBackend, crosslink::proto::PacketId::PlayerAuthInput, 0, mLoginCapture, plugin);
     pipeline.add(crosslink::net::Flow::ToBackend, crosslink::proto::PacketId::RequestNetworkSettings, 0, mLoginCapture, plugin);
     pipeline.add(crosslink::net::Flow::ToBackend, crosslink::proto::PacketId::ClientCacheStatus, 0, mLoginCapture, plugin);
     pipeline.add(crosslink::net::Flow::ToBackend, crosslink::proto::PacketId::RequestChunkRadius, 0, mLoginCapture, plugin);
